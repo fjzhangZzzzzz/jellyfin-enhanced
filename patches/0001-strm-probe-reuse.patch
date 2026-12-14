@@ -1,0 +1,636 @@
+diff --git a/Emby.Server.Implementations/Library/MediaSourceManager.cs b/Emby.Server.Implementations/Library/MediaSourceManager.cs
+--- a/Emby.Server.Implementations/Library/MediaSourceManager.cs
++++ b/Emby.Server.Implementations/Library/MediaSourceManager.cs
+@@ -186,14 +186,36 @@
+                     || (item.MediaType == MediaType.Audio && mediaSources[0].MediaStreams.All(i => i.Type != MediaStreamType.Audio))))
+             {
+-                await item.RefreshMetadata(
+-                    new MetadataRefreshOptions(_directoryService)
+-                    {
+-                        EnableRemoteContentProbe = true,
+-                        MetadataRefreshMode = MetadataRefreshMode.FullRefresh
+-                    },
+-                    cancellationToken).ConfigureAwait(false);
+-
+-                mediaSources = GetStaticMediaSources(item, enablePathSubstitution, user);
+-                ResolveSymlinkPaths(mediaSources, enablePathSubstitution);
++                var rule = mediaSources.Count == 1 && mediaSources[0].Protocol == MediaProtocol.Http
++                    && Guid.TryParse(mediaSources[0].Id, out var sourceId) && sourceId.Equals(item.Id)
++                    ? StrmReuse.For(item) : null;
++                Task Refresh(CancellationToken token) => item.RefreshMetadata(
++                    new MetadataRefreshOptions(_directoryService)
++                    {
++                        EnableRemoteContentProbe = true,
++                        MetadataRefreshMode = MetadataRefreshMode.FullRefresh
++                    },
++                    token);
++
++                string address = null;
++                if (rule == null)
++                {
++                    await Refresh(cancellationToken).ConfigureAwait(false);
++                }
++                else
++                {
++                    address = await rule.ResolveAsync(item, () => GetStaticMediaSources(item, false).Single(), Refresh, cancellationToken).ConfigureAwait(false);
++
++                    if (user != null && _libraryManager.GetItemById<BaseItem>(item.Id, user) == null)
++                    {
++                        throw new UnauthorizedAccessException();
++                    }
++                }
++
++                mediaSources = GetStaticMediaSources(item, enablePathSubstitution, user);
++                ResolveSymlinkPaths(mediaSources, enablePathSubstitution);
++                if (address != null)
++                {
++                    mediaSources.Single().Path = address;
++                }
+             }
+ 
+diff --git a/MediaBrowser.Providers/MediaInfo/FFProbeVideoInfo.cs b/MediaBrowser.Providers/MediaInfo/FFProbeVideoInfo.cs
+--- a/MediaBrowser.Providers/MediaInfo/FFProbeVideoInfo.cs
++++ b/MediaBrowser.Providers/MediaInfo/FFProbeVideoInfo.cs
+@@ -81,5 +81,6 @@
+             where T : Video
+         {
+-            BlurayDiscInfo? blurayDiscInfo = null;
++            using var write = StrmReuse.For(item)?.Begin(item);
++            BlurayDiscInfo? blurayDiscInfo = null;
+ 
+             Model.MediaInfo.MediaInfo? mediaInfoResult = null;
+@@ -142,5 +143,6 @@
+                 else
+                 {
+-                    mediaInfoResult = await GetMediaInfo(item, cancellationToken).ConfigureAwait(false);
++                    write?.Check();
++                    mediaInfoResult = await GetMediaInfo(item, cancellationToken, write?.Address).ConfigureAwait(false);
+                 }
+ 
+@@ -148,5 +150,10 @@
+             }
+ 
+-            await Fetch(item, cancellationToken, mediaInfoResult, blurayDiscInfo, options).ConfigureAwait(false);
++            if (write != null)
++            {
++                await write.EnterAsync(cancellationToken).ConfigureAwait(false);
++            }
++
++            await Fetch(item, cancellationToken, mediaInfoResult, blurayDiscInfo, options, write).ConfigureAwait(false);
+ 
+             return ItemUpdateType.MetadataImport;
+@@ -154,6 +161,7 @@
+ 
+         private Task<Model.MediaInfo.MediaInfo> GetMediaInfo(
+-            Video item,
+-            CancellationToken cancellationToken)
++            Video item,
++            CancellationToken cancellationToken,
++            string? currentAddress = null)
+         {
+             cancellationToken.ThrowIfCancellationRequested();
+@@ -164,5 +172,5 @@
+             if (item.IsShortcut)
+             {
+-                path = item.ShortcutPath;
++                path = currentAddress ?? item.ShortcutPath;
+                 protocol = _mediaSourceManager.GetPathProtocol(path);
+             }
+@@ -188,6 +196,7 @@
+             CancellationToken cancellationToken,
+             Model.MediaInfo.MediaInfo? mediaInfo,
+-            BlurayDiscInfo? blurayInfo,
+-            MetadataRefreshOptions options)
++            BlurayDiscInfo? blurayInfo,
++            MetadataRefreshOptions options,
++            StrmReuse.Write? write = null)
+         {
+             List<MediaStream> mediaStreams = new List<MediaStream>();
+@@ -270,5 +279,7 @@
+             video.HasSubtitles = mediaStreams.Any(i => i.Type == MediaStreamType.Subtitle);
+ 
+-            _mediaStreamRepository.SaveMediaStreams(video.Id, mediaStreams, cancellationToken);
++            write?.Check();
++            _mediaStreamRepository.SaveMediaStreams(video.Id, mediaStreams, cancellationToken);
++            write?.Saved(mediaInfo != null);
+ 
+             _mediaAttachmentRepository.SaveMediaAttachments(video.Id, mediaAttachments, cancellationToken);
+diff --git a/MediaBrowser.Controller/Providers/StrmReuse.cs b/MediaBrowser.Controller/Providers/StrmReuse.cs
+new file mode 100644
+--- /dev/null
++++ b/MediaBrowser.Controller/Providers/StrmReuse.cs
+@@ -0,0 +1,514 @@
++#nullable enable
++#pragma warning disable CS1591
++
++using System;
++using System.Collections.Concurrent;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Security.Cryptography;
++using System.Text;
++using System.Text.Json;
++using System.Threading;
++using System.Threading.Tasks;
++using MediaBrowser.Controller.Entities;
++using MediaBrowser.Model.Dto;
++using MediaBrowser.Model.Entities;
++
++namespace MediaBrowser.Controller.Providers;
++
++/// <summary>Opt-in technical track reuse. No user, playback URL or session is cached.</summary>
++public sealed class StrmReuse : IDisposable
++{
++    private static readonly AsyncLocal<Receipt?> Current = new();
++    private static readonly ConcurrentDictionary<Guid, StrmReuse> Rules = new();
++    private static readonly string? Mode = Environment.GetEnvironmentVariable("JF_STRM_MODE");
++    private static readonly string? Origin = Environment.GetEnvironmentVariable("JF_STRM_ORIGIN");
++    private readonly Rule _rule;
++    private readonly bool _enforce;
++    private readonly SemaphoreSlim _writer = new(1, 1);
++    private readonly object _gate = new();
++    private readonly Dictionary<string, Lazy<Task>> _pending = new(StringComparer.Ordinal);
++    private string? _binding;
++    private long _highest;
++    private long _lastClock;
++    private long _epoch;
++
++    private StrmReuse(Rule rule, bool enforce)
++    {
++        _rule = rule;
++        _enforce = enforce;
++        try
++        {
++            if (enforce && File.Exists(CachePath()) && new FileInfo(CachePath()).Length < 1024
++                && JsonSerializer.Deserialize<Binding>(File.ReadAllText(CachePath())) is { Batch: > 0 } saved)
++            {
++                _highest = saved.Batch;
++                _binding = saved.Value;
++            }
++        }
++        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
++        {
++            // A missing or invalid local binding is a cold start.
++        }
++    }
++
++    public static StrmReuse? For(BaseItem item)
++    {
++        if (Mode is not ("observe" or "enforce") || string.IsNullOrEmpty(Origin)
++            || item is not Video || item.Id.Equals(Guid.Empty) || string.IsNullOrEmpty(item.Path)
++            || !item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
++        {
++            return null;
++        }
++
++        if (item.Path.Split('/').Skip(1).Any(p => p is "" or "." or ".."))
++        {
++            return null;
++        }
++
++        var paths = Environment.GetEnvironmentVariable("JF_STRM_PATHS") ?? string.Empty;
++        var matches = paths.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
++            .Select(line => line.Split('=', 2))
++            .Where(pair => pair.Length == 2 && pair.All(path => path.Length > 2 && path[0] == '/' && path[^1] == '/'
++                && !path[1..^1].Split('/').Any(part => part is "" or "." or ".."))
++                && item.Path.StartsWith(pair[0], StringComparison.Ordinal))
++            .ToArray();
++        if (matches.Length != 1)
++        {
++            return null;
++        }
++
++        var prefix = Origin + "/d" + matches[0][1];
++        try
++        {
++            CheckPath(item.Path);
++            if (new FileInfo(item.Path).Length > 8192 || !File.ReadAllText(item.Path).Trim().StartsWith(prefix, StringComparison.Ordinal))
++            {
++                return null;
++            }
++        }
++        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
++        {
++            return null;
++        }
++
++        return Rules.GetOrAdd(item.Id, _ => new StrmReuse(new Rule(item.Id, item.Path, prefix), Mode == "enforce"));
++    }
++
++    private string CachePath() => "/cache/strm-v2/" + _rule.Item.ToString("N");
++
++    private void Persist()
++    {
++        if (!_enforce)
++        {
++            return;
++        }
++
++        try
++        {
++            Directory.CreateDirectory("/cache/strm-v2");
++            var tmp = CachePath() + ".tmp";
++            File.WriteAllText(tmp, JsonSerializer.Serialize(new Binding(_highest, _binding)));
++            File.Move(tmp, CachePath(), true);
++        }
++        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
++        {
++            Console.WriteLine("StrmReuse result=cache_write_failed");
++        }
++    }
++
++    private static string Hash(string text)
++        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
++
++    private static void CheckPath(string path)
++    {
++        for (var current = path; !string.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
++        {
++            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
++            {
++                throw new IOException("Unsupported link in STRM evidence");
++            }
++        }
++    }
++
++    private static string External(BaseItem item)
++    {
++        var files = new SortedSet<string>(StringComparer.Ordinal);
++        var stem = Path.GetFileNameWithoutExtension(item.Path);
++        var folder = Path.GetDirectoryName(item.Path)!;
++        var internalFolder = item.GetInternalMetadataPath();
++        foreach (var directory in new[] { folder, internalFolder })
++        {
++            if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory))
++            {
++                continue;
++            }
++
++            CheckPath(directory);
++            foreach (var file in Directory.EnumerateFiles(directory))
++            {
++                if (directory == folder && !Path.GetFileName(file).StartsWith(stem + ".", StringComparison.OrdinalIgnoreCase))
++                {
++                    continue;
++                }
++
++                if (Path.GetExtension(file).ToLowerInvariant() is ".srt" or ".vtt" or ".ass" or ".ssa" or ".sub" or ".idx" or ".sup" or ".smi" or ".mks" or ".mka" or ".aac" or ".ac3" or ".dts" or ".flac" or ".mp3" or ".wav" or ".eac3")
++                {
++                    files.Add(file);
++                }
++            }
++        }
++
++        foreach (var track in item.GetMediaStreams().Where(s => s.IsExternal))
++        {
++            if (string.IsNullOrEmpty(track.Path) || !Path.IsPathFullyQualified(track.Path)
++                || (Path.GetDirectoryName(track.Path) != folder && Path.GetDirectoryName(track.Path) != internalFolder))
++            {
++                throw new IOException("Unsupported external track");
++            }
++
++            files.Add(track.Path);
++        }
++
++        var manifest = new List<string>();
++        long length = 0;
++        foreach (var file in files)
++        {
++            CheckPath(file);
++            using var stream = File.OpenRead(file);
++            length += stream.Length;
++            if (length > 16 * 1024 * 1024 || files.Count > 64)
++            {
++                throw new IOException("External tracks exceed reuse budget");
++            }
++
++            manifest.Add((Path.GetDirectoryName(file) == folder ? "media/" : "metadata/") +
++                Path.GetFileName(file) + ":" + Convert.ToHexString(SHA256.HashData(stream)));
++        }
++
++        return Hash(JsonSerializer.Serialize(manifest));
++    }
++
++    private string Address(string path, long now)
++    {
++        CheckPath(path);
++        if (new FileInfo(path).Length > 8192)
++        {
++            throw new IOException("Invalid STRM input");
++        }
++
++        var address = File.ReadAllText(path).Trim();
++        int query = address.IndexOf('?', StringComparison.Ordinal);
++        if (query < 0 || path != _rule.Path || !address.StartsWith(_rule.Prefix, StringComparison.Ordinal) ||
++            !address.AsSpan(query).StartsWith("?sign=", StringComparison.Ordinal) ||
++            !Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != "http"
++            || uri.UserInfo.Length > 0 || !uri.AbsolutePath.StartsWith("/d/", StringComparison.Ordinal)
++            || address.Contains('\\', StringComparison.Ordinal) || address.Contains('#', StringComparison.Ordinal) || address.Contains("%2f", StringComparison.OrdinalIgnoreCase)
++            || address.Contains("%5c", StringComparison.OrdinalIgnoreCase) || address.Contains("%2e", StringComparison.OrdinalIgnoreCase))
++        {
++            throw new IOException("Unexpected STRM source");
++        }
++
++        var sign = address[(query + 6)..].Split(':');
++        if (sign.Length != 2 || sign[0].Length != 44 || sign[0][43] != '='
++            || !sign[0][..43].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
++            || !sign[1].All(char.IsAsciiDigit) || !long.TryParse(sign[1], out long until)
++            || until <= now || until > now + 86400)
++        {
++            throw new IOException("Invalid STRM signature window");
++        }
++
++        return address;
++    }
++
++    private Snapshot Read(BaseItem item)
++    {
++        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
++        string? address = null;
++        try
++        {
++            address = Address(item.Path, now);
++            var raw = address[..address.IndexOf('?', StringComparison.Ordinal)];
++            var remote = Uri.UnescapeDataString(raw[(Origin!.Length + 2)..]);
++            if (remote.Skip(1).Any(char.IsControl) || remote.Split('/').Skip(1).Any(part => part is "." or ".." or ""))
++            {
++                throw new IOException("Unsafe remote path");
++            }
++
++            var split = remote.LastIndexOf('/');
++            var parent = Hash(remote[..split]);
++            var path = "/proof/" + parent + ".json";
++            if (new FileInfo(path).Length > 4194304)
++            {
++                throw new IOException("Oversized proof");
++            }
++
++            var proof = JsonSerializer.Deserialize<Proof>(File.ReadAllText(path));
++            if (proof is not null && proof.Batch > 0)
++            {
++                lock (_gate)
++                {
++                    if (proof.Batch < _highest || now < _lastClock)
++                    {
++                        _binding = null;
++                        Persist();
++                        return new(null, address, 0);
++                    }
++
++                    var changed = _highest != proof.Batch;
++                    _highest = proof.Batch;
++                    if (changed && _binding != null)
++                    {
++                        Persist();
++                    }
++
++                    _lastClock = now;
++                }
++
++                if (proof.Schema == 2 && proof.Checked <= now && proof.Checked > now - 1800 &&
++                    proof.Parent == parent && proof.Files != null &&
++                    proof.Files.TryGetValue(remote[(split + 1)..], out var entry) && entry != null &&
++                    entry.Sha1 is { Length: 40 } && entry.Sha1.All(Uri.IsHexDigit) && entry.Size > 0 &&
++                    Guid.TryParseExact(entry.Generation, "N", out _))
++                {
++                    return new(Hash(JsonSerializer.Serialize(new { item.Id, item.Path, Source = Hash(raw), entry.Sha1, entry.Size, entry.Generation, External = External(item) })), address, proof.Batch);
++                }
++            }
++        }
++        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
++        {
++            // Unknown versions never grant reuse.
++        }
++
++        lock (_gate)
++        {
++            _binding = null;
++            Persist();
++        }
++
++        return new(null, address, 0);
++    }
++
++    private static string? Fingerprint(MediaSourceInfo source)
++    {
++        var streams = source.MediaStreams;
++        if (source.RunTimeTicks is not > 0 || string.IsNullOrEmpty(source.Container)
++            || !streams.Any(s => s.Type == MediaStreamType.Video && !string.IsNullOrEmpty(s.Codec))
++            || !streams.Any(s => s.Type == MediaStreamType.Audio && !string.IsNullOrEmpty(s.Codec)))
++        {
++            return null;
++        }
++
++        return Hash(JsonSerializer.Serialize(new { source.Id, source.Container, source.RunTimeTicks, Tracks = streams.OrderBy(s => s.Index).Select(s => new { s.Index, s.Type, s.Codec, s.Language, s.IsExternal, s.IsDefault, s.IsForced, s.Width, s.Height, s.Channels }) }));
++    }
++
++    private void Event(string reason, long start)
++        => Console.WriteLine("StrmReuse mode={0} result={1} elapsed_ms={2}", _enforce ? "enforce" : "observe", reason, (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
++
++    public async Task<string?> ResolveAsync(BaseItem item, Func<MediaSourceInfo> readRaw, Func<CancellationToken, Task> refresh, CancellationToken cancellationToken)
++    {
++        var start = Stopwatch.GetTimestamp();
++        var before = Read(item);
++        if (!_enforce)
++        {
++            await Refresh(item, before, readRaw, refresh, cancellationToken).ConfigureAwait(false);
++            return null;
++        }
++
++        if (before.Address == null)
++        {
++            Event("invalid_source", start);
++            throw new IOException("Managed STRM source is not current");
++        }
++
++        var key = before.Key ?? "unknown";
++        Lazy<Task> shared;
++        bool joined;
++        lock (_gate)
++        {
++            joined = _pending.TryGetValue(key, out var existing);
++            shared = existing ?? new Lazy<Task>(() => RunAsync());
++            _pending[key] = shared;
++        }
++
++        async Task RunAsync()
++        {
++            try
++            {
++                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
++                await Refresh(item, before, readRaw, refresh, timeout.Token).ConfigureAwait(false);
++            }
++            catch
++            {
++                Event("failed", start);
++                throw;
++            }
++            finally
++            {
++                lock (_gate)
++                {
++                    _pending.Remove(key);
++                }
++            }
++        }
++
++        await shared.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
++        if (joined)
++        {
++            Event("wait", start);
++        }
++
++        var latest = Read(item);
++        if (latest.Address == null || latest.Key != before.Key)
++        {
++            throw new IOException("Managed STRM changed during playback preparation");
++        }
++
++        return latest.Address;
++    }
++
++    private async Task Refresh(BaseItem item, Snapshot before, Func<MediaSourceInfo> readRaw, Func<CancellationToken, Task> refresh, CancellationToken token)
++    {
++        var start = Stopwatch.GetTimestamp();
++        var fp = Fingerprint(readRaw());
++        bool match;
++        lock (_gate)
++        {
++            match = fp != null && before.Key != null && _highest == before.Batch && _binding == before.Key + fp;
++            if (!match || !_enforce)
++            {
++                _binding = null;
++                Persist();
++            }
++        }
++
++        if (_enforce && match)
++        {
++            Event("hit", start);
++            return;
++        }
++
++        var old = Current.Value;
++        var receipt = new Receipt(item.Id, before.Key);
++        Current.Value = receipt;
++        try
++        {
++            await refresh(token).ConfigureAwait(false);
++        }
++        finally
++        {
++            Current.Value = old;
++        }
++
++        if (!receipt.Committed)
++        {
++            Event("uncommitted", start);
++            if (_enforce)
++            {
++                throw new IOException("No committed STRM probe");
++            }
++
++            return;
++        }
++
++        var after = Read(item);
++        var saved = Fingerprint(readRaw());
++        lock (_gate)
++        {
++            if (saved != null && after.Key != null && before.Key == after.Key && after.Batch == _highest
++                && receipt.Epoch == _epoch)
++            {
++                _binding = after.Key + saved;
++                Persist();
++                Event(match ? (fp == saved ? "would_hit" : "mismatch") : "probe", start);
++            }
++            else
++            {
++                Event("unbound", start);
++            }
++        }
++    }
++
++    public Write Begin(BaseItem item) => new(this, item);
++
++    public void Dispose() => _writer.Dispose();
++
++    private sealed record Rule(Guid Item, string Path, string Prefix);
++
++    private sealed record Binding(long Batch, string? Value);
++
++    private sealed record Entry(string Sha1, long Size, string Generation);
++
++    private sealed record Proof(int Schema, long Batch, long Checked, string Parent, Dictionary<string, Entry> Files);
++
++    private sealed record Snapshot(string? Key, string? Address, long Batch);
++
++    private sealed record Receipt(Guid Item, string? Key)
++    {
++        public long Epoch { get; set; }
++
++        public bool Committed { get; set; }
++    }
++
++    public sealed class Write : IDisposable
++    {
++        private readonly StrmReuse _owner;
++        private readonly BaseItem _item;
++        private readonly Snapshot _version;
++
++        private bool _entered;
++
++        internal Write(StrmReuse owner, BaseItem item)
++        {
++            _owner = owner;
++            _item = item;
++            _version = owner.Read(item);
++        }
++
++        public string? Address => _owner._enforce ? _version.Address : null;
++
++        public async Task EnterAsync(CancellationToken token)
++        {
++            await _owner._writer.WaitAsync(token).ConfigureAwait(false);
++            _entered = true;
++            Check();
++        }
++
++        public void Check()
++        {
++            var receipt = Current.Value;
++            if (_owner._enforce && (_version.Address == null || _owner.Read(_item).Key != _version.Key
++                || (receipt != null && receipt.Item.Equals(_item.Id) && receipt.Key != _version.Key)))
++            {
++                throw new IOException("Stale STRM probe");
++            }
++        }
++
++        public void Saved(bool probed)
++        {
++            lock (_owner._gate)
++            {
++                _owner._binding = null;
++                _owner.Persist();
++                ++_owner._epoch;
++                var receipt = Current.Value;
++                if (probed && receipt != null && receipt.Item.Equals(_item.Id) && receipt.Key == _version.Key)
++                {
++                    receipt.Committed = true;
++                    receipt.Epoch = _owner._epoch;
++                }
++            }
++        }
++
++        public void Dispose()
++        {
++            if (_entered)
++            {
++                _entered = false;
++                _owner._writer.Release();
++            }
++        }
++    }
++}

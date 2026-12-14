@@ -1,0 +1,91 @@
+name: Release
+on:
+  push:
+    tags: ['v*-r*']
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+concurrency:
+  group: publish-enhanced
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      IMAGE: ghcr.io/fjzhangzzzzzz/jellyfin-enhanced
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a new tag on main for the pinned upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . ./upstream.env
+          git merge-base --is-ancestor HEAD origin/main
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?-r[1-9][0-9]*$ ]]
+          release=${GITHUB_REF_NAME#v}
+          base_tag=${BASE%@*}
+          [[ "${release%-r*}" = "${base_tag##*:}" ]]
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then exit 1; fi
+          echo "RELEASE=$release" >> "$GITHUB_ENV"
+      - run: bash scripts/check.sh
+      - name: Prepare corresponding source and SPDX inventory
+        run: |
+          set -euo pipefail
+          . ./upstream.env
+          mkdir -p dist
+          curl -fsSL --retry 3 https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz -o work/syft.tgz
+          echo 'ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b  work/syft.tgz' | sha256sum -c -
+          tar -xzf work/syft.tgz -C work syft
+          docker tag "$(cat work/candidate/image.id)" "$IMAGE:$RELEASE"
+          work/syft "docker:$IMAGE:$RELEASE" -o spdx-json=dist/sbom.spdx.json
+          cp work/jf.tgz "dist/jellyfin-$UPSTREAM.tar.gz"
+          git archive --format=tar.gz --prefix="jellyfin-enhanced-$RELEASE/" -o "dist/jellyfin-enhanced-$RELEASE.tar.gz" HEAD
+          cp LICENSE dist/
+      - name: Publish exactly the tested linux/amd64 image
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . ./upstream.env
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          rev=$(git rev-parse HEAD)
+          for tag in "$RELEASE" "sha-$rev"; do
+            if docker buildx imagetools inspect "$IMAGE:$tag" >work/existing 2>&1; then
+              echo "Refusing to overwrite $tag"; exit 1
+            fi
+            grep -Eiq 'not found|manifest unknown|name unknown|404' work/existing || { cat work/existing; exit 1; }
+          done
+          for tag in "$RELEASE" "sha-$rev"; do
+            docker tag "$(cat work/candidate/image.id)" "$IMAGE:$tag"
+            docker push --platform linux/amd64 "$IMAGE:$tag"
+            docker buildx imagetools inspect --raw "$IMAGE:$tag" > "work/$tag.json"
+          done
+          cmp "work/$RELEASE.json" "work/sha-$rev.json"
+          test "$(jq -er .config.digest "work/$RELEASE.json")" = "$(cat work/candidate/image.id)"
+          digest=sha256:$(sha256sum "work/$RELEASE.json" | cut -d' ' -f1)
+          docker buildx imagetools inspect "$IMAGE@$digest" >/dev/null
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          jq -n --arg version "$RELEASE" --arg revision "$rev" --arg image "$IMAGE" --arg digest "$digest" --arg upstream "$UPSTREAM" --arg base "$BASE" --arg config "$(cat work/candidate/image.id)" '{version:$version,revision:$revision,image:$image,digest:$digest,config:$config,upstream:$upstream,base:$base}' >dist/release.json
+          (cd dist && sha256sum LICENSE *.tar.gz *.json > SHA256SUMS)
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "linux/amd64 · $IMAGE:$RELEASE@$(jq -r .digest dist/release.json)" > work/notes
+          echo >> work/notes
+          cat CHANGELOG.md >> work/notes
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Jellyfin Enhanced $RELEASE" --notes-file work/notes
